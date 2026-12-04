@@ -1,0 +1,148 @@
+Gate the macOS keychain certificate source behind a cargo feature 'keychain'
+(default on, as upstream behaves). Its Security.framework calls (SecKeyCreateSignature,
+kSecKeyAlgorithm*) exist from macOS 10.12; the 10.9 build turns it off and signs with
+certificate files (--p12-file / --pem-file).
+
+diff -ru a/apple-codesign/Cargo.toml b/apple-codesign/Cargo.toml
+--- a/apple-codesign/Cargo.toml	2026-12-04 22:25:45.000000000 +0100
++++ b/apple-codesign/Cargo.toml	2026-12-04 22:25:54.000000000 +0100
+@@ -104,8 +104,8 @@
+ version = "0.20.0"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+-security-framework = { version = "2.11.1", features = ["OSX_10_12"] }
+-security-framework-sys = { version = "2.12.1", features = ["OSX_10_12"] }
++security-framework = { version = "2.11.1", features = ["OSX_10_12"], optional = true }
++security-framework-sys = { version = "2.12.1", features = ["OSX_10_12"], optional = true }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+ widestring = { version = "1.1.0" }
+@@ -120,7 +120,9 @@
+ zip = { version = "2.2.1", default-features = false }
+ 
+ [features]
+-default = ["notarize"]
++default = ["keychain", "notarize"]
++# the macOS keychain as a certificate source (Security.framework APIs of macOS 10.12)
++keychain = ["dep:security-framework", "dep:security-framework-sys"]
+ notarize = [
+     "app-store-connect",
+     "aws-config",
+diff -ru a/apple-codesign/src/cli/certificate_source.rs b/apple-codesign/src/cli/certificate_source.rs
+--- a/apple-codesign/src/cli/certificate_source.rs	2026-12-04 22:25:45.000000000 +0100
++++ b/apple-codesign/src/cli/certificate_source.rs	2026-12-04 22:25:54.000000000 +0100
+@@ -28,7 +28,7 @@
+     std::str::FromStr,
+ };
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(all(target_os = "macos", feature = "keychain"))]
+ use crate::macos::{keychain_find_code_signing_certificates, KeychainDomain};
+ 
+ #[cfg(target_os = "windows")]
+@@ -220,7 +220,7 @@
+ }
+ 
+ impl KeySource for MacosKeychainSigningKey {
+-    #[cfg(target_os = "macos")]
++    #[cfg(all(target_os = "macos", feature = "keychain"))]
+     fn resolve_certificates(&self) -> Result<SigningCertificates, AppleCodesignError> {
+         // No arguments pertinent to keychains. Don't even speak to the
+         // keychain API since this could only error.
+@@ -266,7 +266,7 @@
+         Ok(res)
+     }
+ 
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(all(target_os = "macos", feature = "keychain")))]
+     fn resolve_certificates(&self) -> Result<SigningCertificates, AppleCodesignError> {
+         if !self.domains.is_empty() || self.sha256_fingerprint.is_some() {
+             error!(
+diff -ru a/apple-codesign/src/cli/mod.rs b/apple-codesign/src/cli/mod.rs
+--- a/apple-codesign/src/cli/mod.rs	2026-12-04 22:25:45.000000000 +0100
++++ b/apple-codesign/src/cli/mod.rs	2026-12-04 22:25:54.000000000 +0100
+@@ -53,7 +53,7 @@
+     yubikey::{PinPolicy, TouchPolicy},
+ };
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(all(target_os = "macos", feature = "keychain"))]
+ use crate::macos::{
+     keychain_find_code_signing_certificates, macos_keychain_find_certificate_chain, KeychainDomain,
+ };
+@@ -657,7 +657,7 @@
+ }
+ 
+ impl CliCommand for KeychainExportCertificateChain {
+-    #[cfg(target_os = "macos")]
++    #[cfg(all(target_os = "macos", feature = "keychain"))]
+     fn run(&self, _context: &Context) -> Result<(), AppleCodesignError> {
+         let domain = KeychainDomain::try_from(self.domain.as_str())
+             .expect("clap should have validated domain values");
+@@ -689,7 +689,7 @@
+         Ok(())
+     }
+ 
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(all(target_os = "macos", feature = "keychain")))]
+     fn run(&self, _context: &Context) -> Result<(), AppleCodesignError> {
+         Err(AppleCodesignError::CliGeneralError(
+             "macOS Keychain export only supported on macOS".to_string(),
+@@ -705,7 +705,7 @@
+ }
+ 
+ impl CliCommand for KeychainPrintCertificates {
+-    #[cfg(target_os = "macos")]
++    #[cfg(all(target_os = "macos", feature = "keychain"))]
+     fn run(&self, _context: &Context) -> Result<(), AppleCodesignError> {
+         let domain = KeychainDomain::try_from(self.domain.as_str())
+             .expect("clap should have validated domain values");
+@@ -722,7 +722,7 @@
+         Ok(())
+     }
+ 
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(all(target_os = "macos", feature = "keychain")))]
+     fn run(&self, _context: &Context) -> Result<(), AppleCodesignError> {
+         Err(AppleCodesignError::CliGeneralError(
+             "macOS Keychain integration supported on macOS".to_string(),
+diff -ru a/apple-codesign/src/error.rs b/apple-codesign/src/error.rs
+--- a/apple-codesign/src/error.rs	2026-12-04 22:25:45.000000000 +0100
++++ b/apple-codesign/src/error.rs	2026-12-04 22:25:54.000000000 +0100
+@@ -228,7 +228,7 @@
+     #[error("error parsing PFX data: {0}")]
+     PfxParseError(String),
+ 
+-    #[cfg(target_os = "macos")]
++    #[cfg(all(target_os = "macos", feature = "keychain"))]
+     #[error("SecurityFramework error: {0}")]
+     SecurityFramework(#[from] security_framework::base::Error),
+ 
+diff -ru a/apple-codesign/src/lib.rs b/apple-codesign/src/lib.rs
+--- a/apple-codesign/src/lib.rs	2026-12-04 22:25:45.000000000 +0100
++++ b/apple-codesign/src/lib.rs	2026-12-04 22:25:54.000000000 +0100
+@@ -135,10 +135,10 @@
+ mod macho;
+ pub use macho::*;
+ pub mod macho_builder;
+-#[cfg(target_os = "macos")]
++#[cfg(all(target_os = "macos", feature = "keychain"))]
+ #[allow(non_upper_case_globals)]
+ mod macos;
+-#[cfg(target_os = "macos")]
++#[cfg(all(target_os = "macos", feature = "keychain"))]
+ pub use macos::*;
+ mod macho_signing;
+ pub use macho_signing::*;
+diff -ru a/apple-codesign/src/plist_der.rs b/apple-codesign/src/plist_der.rs
+--- a/apple-codesign/src/plist_der.rs	2026-12-04 22:25:45.000000000 +0100
++++ b/apple-codesign/src/plist_der.rs	2026-12-04 22:25:54.000000000 +0100
+@@ -389,7 +389,7 @@
+     // This test is failing in CI. Older versions of macOS / codesign likely have
+     // a different DER encoding mechanism.
+     // #[test]
+-    #[cfg(target_os = "macos")]
++    #[cfg(all(target_os = "macos", feature = "keychain"))]
+     #[allow(unused)]
+     fn apple_der_entitlements_encoding() -> Result<()> {
+         // `codesign` prints "unknown exception" if we attempt to serialize a plist where
