@@ -1,0 +1,73 @@
+backport-toolkit overlay: tailscale_set_no_logs_no_support - tsnet uploads
+its logs to log.tailscale.com unless TS_NO_LOGS_NO_SUPPORT is set, and a Go
+c-archive reads the environment only once, at load: a program could not opt
+out at run time. This calls envknob.SetNoLogsNoSupport (what tailscaled
+--no-logs-no-support does). Remove once upstream libtailscale offers it.
+
+diff --git a/tailscale.c b/tailscale.c
+index 68d88ac..6fb6b45 100644
+--- a/tailscale.c
++++ b/tailscale.c
+@@ -28,6 +28,7 @@ extern int TsnetLoopback(int sd, char* addrOut, size_t addrLen, char* proxyOut,
+ extern int TsnetStatusJSON(int sd, char** jsonOut);
+ extern int TsnetCertPair(int sd, char* domain, char** certOut, char** keyOut);
+ extern int TsnetEnableFunnelToLocalhostPlaintextHttp1(int sd, int localhostPort);
++extern int TsnetSetNoLogsNoSupport();
+ 
+ tailscale tailscale_new() {
+ 	return TsnetNewServer();
+@@ -99,6 +100,10 @@ int tailscale_cert_pair(tailscale sd, const char* domain, char** cert_out, char*
+ 	return TsnetCertPair(sd, (char*)domain, cert_out, key_out);
+ }
+ 
++int tailscale_set_no_logs_no_support(void) {
++	return TsnetSetNoLogsNoSupport();
++}
++
+ int tailscale_errmsg(tailscale sd, char* buf, size_t buflen) {
+ 	return TsnetErrmsg(sd, buf, buflen);
+ }
+diff --git a/tailscale.go b/tailscale.go
+index 64eb836..9e2926b 100644
+--- a/tailscale.go
++++ b/tailscale.go
+@@ -24,6 +24,7 @@ import (
+ 	"unsafe"
+ 
+ 	"golang.org/x/sys/unix"
++	"tailscale.com/envknob"
+ 	"tailscale.com/hostinfo"
+ 	"tailscale.com/ipn"
+ 	"tailscale.com/tsnet"
+@@ -744,6 +745,12 @@ func TsnetCertPair(sd C.int, domain *C.char, certOut, keyOut **C.char) C.int {
+ 	return s.recErr(nil)
+ }
+ 
++//export TsnetSetNoLogsNoSupport
++func TsnetSetNoLogsNoSupport() C.int {
++	envknob.SetNoLogsNoSupport()
++	return 0
++}
++
+ //export TsnetEnableFunnelToLocalhostPlaintextHttp1
+ func TsnetEnableFunnelToLocalhostPlaintextHttp1(sd C.int, localhostPort C.int) C.int {
+ 	s := getServer(sd)
+diff --git a/tailscale.h b/tailscale.h
+index c3fe38f..4fc429e 100644
+--- a/tailscale.h
++++ b/tailscale.h
+@@ -221,6 +221,14 @@ extern int tailscale_status_json(tailscale sd, char** json_out);
+ // 	-1    - call tailscale_errmsg for details (*cert_out, *key_out are NULL)
+ extern int tailscale_cert_pair(tailscale sd, const char* domain, char** cert_out, char** key_out);
+ 
++// tailscale_set_no_logs_no_support opts the process out of uploading its
++// logs to Tailscale (log.tailscale.com) and of technical support, like
++// tailscaled --no-logs-no-support. It applies to every server of the
++// process; call it before the first tailscale_start.
++//
++// Returns zero.
++extern int tailscale_set_no_logs_no_support(void);
++
+ // tailscale_enable_funnel_to_localhost_plaintext_http1 configures sd to have
+ // Tailscale Funnel enabled, routing requests from the public web
+ // (without any authentication) down to this Tailscale node, requesting new 

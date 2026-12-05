@@ -4,8 +4,9 @@ PortSystem          1.0
 PortGroup           legacysupport 1.1
 
 name                go-1.27
-version             1.27.3
-# backport-toolkit overlay: Tailscale 1.104.4 requires Go 1.27.3;
+version             1.27.4
+# backport-toolkit overlay: libtailscale (tailscale.com 1.106.3) requires Go 1.27.4;
+# Tailscale 1.104.4 requires Go 1.27.3;
 # retain the Mavericks runtime/linker/x509 patches when updating upstream.
 # 2026-10-31: keep character devices out of Mavericks' select-backed kqueue
 # fallback (PTY EV_CLEAR busy-loop; panic in dropping KN_STAYQUEUED scan).
@@ -30,9 +31,9 @@ master_sites        https://go.dev/dl/ \
                     https://dl.google.com/go/
 distfiles           go${version}.src.tar.gz
 worksrcdir          go
-checksums           rmd160  9cb5b3a646b2e63c2c4f5d7ef5a034114fe3d1f2 \
-                    sha256  6e7749035cf360f06b2575d162ea79df9fda8ef671889e5c375f8e50777f26bb \
-                    size    35134035
+checksums           rmd160  2eae74a418b3c0764641b9f1e558256e3ea68746 \
+                    sha256  73cfb8571aec0c01177687db87163d46aa20e9779672772891aa17654d9a6099 \
+                    size    35153471
 
 depends_build       port:clang-22
 depends_lib         port:legacy-support port:curl-ca-bundle
@@ -62,6 +63,14 @@ build.env           GOROOT=${worksrcpath} \
                     BOOT_GO_LDFLAGS=-extldflags=${prefix}/lib/libMacportsLegacySupport.a \
                     "CGO_LDFLAGS=-g -O2 ${prefix}/lib/libMacportsLegacySupport.a -mmacosx-version-min=10.9"
 
+# backport-toolkit overlay: ship go.env (module proxy + checksum database
+# defaults, without it `go mod download` has no GOPROXY/GOSUMDB) but with
+# GOTOOLCHAIN=local - an automatically downloaded toolchain lacks the
+# Mavericks patches and crashes on 10.9.
+post-patch {
+    reinplace "s|^GOTOOLCHAIN=auto\$|GOTOOLCHAIN=local|" ${worksrcpath}/go.env
+}
+
 post-build {
     if {[file exists ${worksrcpath}/pkg/bootstrap]} {
         delete ${worksrcpath}/pkg/bootstrap
@@ -71,7 +80,7 @@ post-build {
 destroot {
     set grfdir ${destroot}${goroot_final}
     xinstall -d ${grfdir} ${destroot}${prefix}/bin
-    foreach f {api bin lib misc pkg src test VERSION} {
+    foreach f {api bin lib misc pkg src test VERSION go.env} {
         if {[file exists ${worksrcpath}/${f}]} {
             copy ${worksrcpath}/${f} ${grfdir}
         }

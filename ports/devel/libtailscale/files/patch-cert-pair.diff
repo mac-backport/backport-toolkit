@@ -1,0 +1,114 @@
+backport-toolkit overlay: tailscale_cert_pair - the C API has no way to get
+the node's tailnet TLS certificate except tailscale_loopback (a credentialed
+LocalAPI HTTP server on 127.0.0.1) plus an HTTP client in the embedding
+program. This returns the pair from tsnet's in-memory LocalAPI
+(local.Client.CertPair), like tailscale_status_json does for the status.
+Remove once upstream libtailscale exposes certificates.
+
+diff --git a/tailscale.c b/tailscale.c
+index 02b6ee7..68d88ac 100644
+--- a/tailscale.c
++++ b/tailscale.c
+@@ -26,6 +26,7 @@ extern int TsnetListen(int sd, char* net, char* addr, int* listenerOut);
+ extern int TsnetAccept(int ld, int* connOut);
+ extern int TsnetLoopback(int sd, char* addrOut, size_t addrLen, char* proxyOut, char* localOut);
+ extern int TsnetStatusJSON(int sd, char** jsonOut);
++extern int TsnetCertPair(int sd, char* domain, char** certOut, char** keyOut);
+ extern int TsnetEnableFunnelToLocalhostPlaintextHttp1(int sd, int localhostPort);
+ 
+ tailscale tailscale_new() {
+@@ -94,6 +95,10 @@ int tailscale_status_json(tailscale sd, char** json_out) {
+ 	return TsnetStatusJSON(sd, json_out);
+ }
+ 
++int tailscale_cert_pair(tailscale sd, const char* domain, char** cert_out, char** key_out) {
++	return TsnetCertPair(sd, (char*)domain, cert_out, key_out);
++}
++
+ int tailscale_errmsg(tailscale sd, char* buf, size_t buflen) {
+ 	return TsnetErrmsg(sd, buf, buflen);
+ }
+diff --git a/tailscale.go b/tailscale.go
+index fb162cb..64eb836 100644
+--- a/tailscale.go
++++ b/tailscale.go
+@@ -701,6 +701,49 @@ func TsnetStatusJSON(sd C.int, jsonOut **C.char) C.int {
+ 	return 0
+ }
+ 
++// certTimeout bounds a certificate request: a first issuance goes through
++// ACME via the coordination server.
++const certTimeout = 5 * time.Minute
++
++//export TsnetCertPair
++func TsnetCertPair(sd C.int, domain *C.char, certOut, keyOut **C.char) C.int {
++	if certOut == nil || keyOut == nil {
++		panic("cert_pair passed nil cert_out or key_out")
++	}
++	*certOut, *keyOut = nil, nil
++	s := getServer(sd)
++	if s == nil {
++		return C.EBADF
++	}
++	lc, err := s.s.LocalClient()
++	if err != nil {
++		return s.recErr(err)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), certTimeout)
++	defer cancel()
++	name := ""
++	if domain != nil {
++		name = C.GoString(domain)
++	}
++	if name == "" {
++		st, err := lc.StatusWithoutPeers(ctx)
++		if err != nil {
++			return s.recErr(err)
++		}
++		if len(st.CertDomains) == 0 {
++			return s.recErr(fmt.Errorf("libtailscale: no certificate domain (HTTPS certificates off for the tailnet, or not logged in)"))
++		}
++		name = st.CertDomains[0]
++	}
++	certPEM, keyPEM, err := lc.CertPair(ctx, name)
++	if err != nil {
++		return s.recErr(err)
++	}
++	*certOut = C.CString(string(certPEM))
++	*keyOut = C.CString(string(keyPEM))
++	return s.recErr(nil)
++}
++
+ //export TsnetEnableFunnelToLocalhostPlaintextHttp1
+ func TsnetEnableFunnelToLocalhostPlaintextHttp1(sd C.int, localhostPort C.int) C.int {
+ 	s := getServer(sd)
+diff --git a/tailscale.h b/tailscale.h
+index e0d9580..c3fe38f 100644
+--- a/tailscale.h
++++ b/tailscale.h
+@@ -202,6 +202,25 @@ extern int tailscale_loopback(tailscale sd, char* addr_out, size_t addrlen, char
+ // 	-1    - call tailscale_errmsg for details (*json_out is NULL)
+ extern int tailscale_status_json(tailscale sd, char** json_out);
+ 
++// tailscale_cert_pair fetches the node's TLS certificate for domain, one of
++// its MagicDNS names the tailnet issues certificates for (the CertDomains in
++// tailscale_status_json; NULL or "" means the first of them).
++//
++// The certificate (its chain) and its private key are written to *cert_out
++// and *key_out as NUL-terminated, malloc'd PEM strings; the caller owns them
++// and must release both with free(). The first call for a name obtains the
++// certificate from Let's Encrypt through the coordination server and can take
++// a minute; afterwards it is served from the node's state directory and
++// renewed there before it expires, so calling this again (e.g. daily) is how
++// a server picks up the renewed certificate. Requires HTTPS certificates to
++// be enabled for the tailnet.
++//
++// Returns:
++// 	0     - success, *cert_out and *key_out are set
++// 	EBADF - sd is not a valid tailscale
++// 	-1    - call tailscale_errmsg for details (*cert_out, *key_out are NULL)
++extern int tailscale_cert_pair(tailscale sd, const char* domain, char** cert_out, char** key_out);
++
+ // tailscale_enable_funnel_to_localhost_plaintext_http1 configures sd to have
+ // Tailscale Funnel enabled, routing requests from the public web
+ // (without any authentication) down to this Tailscale node, requesting new 

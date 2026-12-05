@@ -1,0 +1,139 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           golang 1.0
+# backport-toolkit overlay: new port (not in MacPorts). Tailscale's tsnet as a
+# C library: a program embeds its own tailnet node, entirely in userspace (no
+# tun device, no root), with its own name and addresses. Built as a Go
+# c-archive with the Mavericks Go backport (go-1.27) and cgo through clang-22
+# for 10.9. Like every Go program on 10.9 it needs LegacySupport; a c-archive
+# does not carry it, so the embedding program links it statically - the
+# pkg-config file names it.
+legacysupport.use_static yes
+
+go.setup            github.com/tailscale/libtailscale da5e102031f151a30e3534766ac23a903cc6f79d
+go.offline_build    yes
+go.bin              ${prefix}/bin/go-1.27
+# upstream has no releases: the date of the commit (go.mod: tailscale.com 1.106.3)
+version             20261203
+revision            0
+
+description         Tailscale (tsnet) embedded in a program, as a C library
+long_description    libtailscale compiles Tailscale into a program: it gets \
+                    its own node on a tailnet, entirely in userspace, and \
+                    can listen and dial there through file descriptors. \
+                    Also installs libtstestcontrol, upstream's local test \
+                    control server, for integration tests without a tailnet.
+
+categories          devel net
+supported_archs     x86_64
+license             BSD
+maintainers         openmaintainer
+homepage            https://github.com/tailscale/libtailscale
+
+# Source from upstream GitHub (golang PG default); vendor tarball made with
+# `go-1.27 mod vendor` from the same source with the patches below applied,
+# hosted as a release asset of the backport-toolkit repo (tag `distfiles`).
+dist_subdir         ${name}
+master_sites-append https://github.com/mac-backport/backport-toolkit/releases/download/distfiles/:vendor
+distfiles-append    ${name}-${version}-vendor.tar.gz:vendor
+
+checksums           ${distname}${extract.suffix} \
+                    rmd160  270b026d8a8689695e56bf93a76206316ed78f37 \
+                    sha256  140a2a15ad4d4eca0d3a0eebe2ce414b721abda2ffcd919451aa21d7499cc470 \
+                    size    90734 \
+                    ${name}-${version}-vendor.tar.gz \
+                    rmd160  0942766a6be943220090395bc402568d7e031443 \
+                    sha256  961f9d2dc07ab041355f69194acada91b7469530941ac599e31317210870b16c \
+                    size    9334178
+
+depends_build-delete port:go
+depends_build-append port:go-1.27 port:legacy-support port:pkgconfig
+depends_lib-append  port:curl-ca-bundle
+
+# cgo (a c-archive needs it) with the toolkit's clang
+compiler.whitelist  macports-clang-22
+
+# backport-toolkit overlay: the API an embedding server needs that upstream's C
+# API lacks (each patch says why; remove once upstream has it).
+patch.pre_args-replace -p0 -p1
+patchfiles          patch-advertise-tags.diff \
+                    patch-cert-pair.diff \
+                    patch-no-logs-no-support.diff \
+                    patch-omit-certstore.diff
+
+post-extract {
+    move ${workpath}/vendor ${worksrcpath}/vendor
+}
+
+build.env-append    CGO_ENABLED=1 \
+                    GOTOOLCHAIN=local \
+                    GOFLAGS=-mod=vendor \
+                    MACOSX_DEPLOYMENT_TARGET=10.9
+
+# ts_omit_certstore: patch-omit-certstore.diff (keychain machine certificates
+# need Security APIs newer than 10.9)
+set go_tags         ts_omit_certstore
+build.pre_args-append \
+    -buildmode=c-archive \
+    -trimpath \
+    -tags ${go_tags}
+build.args          -o build/libtailscale.a .
+
+# upstream's test control server (a second c-archive: its own Go runtime, so a
+# test links it into a separate program from libtailscale)
+post-build {
+    set goenv {}
+    foreach e ${build.env} { lappend goenv [shellescape ${e}] }
+    system -W ${worksrcpath} "env [join ${goenv}] ${go.bin} build -buildmode=c-archive -trimpath -tags ${go_tags} -o build/libtstestcontrol.a ./tstestcontrol"
+}
+
+# backport-toolkit overlay: never build with a Go lacking the Mavericks patches
+pre-build {
+    set compiler_version [string trim [exec ${go.bin} env GOVERSION]]
+    if {![regexp {^go([0-9.]+)$} ${compiler_version} -> compiler_version] ||
+        [vercmp ${compiler_version} 1.27.4] < 0} {
+        return -code error "${name} ${version} requires the Mavericks Go backport >= 1.27.4"
+    }
+}
+
+destroot {
+    xinstall -d ${destroot}${prefix}/include/${name} ${destroot}${prefix}/lib/pkgconfig
+    xinstall -m 0644 ${worksrcpath}/build/libtailscale.a ${destroot}${prefix}/lib/
+    xinstall -m 0644 ${worksrcpath}/tailscale.h ${destroot}${prefix}/include/${name}/
+    xinstall -m 0644 ${worksrcpath}/build/libtstestcontrol.a ${destroot}${prefix}/lib/
+    xinstall -m 0644 ${worksrcpath}/tstestcontrol/tstestcontrol.h ${destroot}${prefix}/include/${name}/
+    # Go's runtime and crypto/x509 (Security, CoreFoundation), the cgo resolver
+    # (libresolv), tailscale's posture serial number (IOKit), LegacySupport
+    # (10.9 lacks symbols Go uses) - all static, nothing to bundle
+    set libs "-L\${libdir} -ltailscale \${libdir}/libMacportsLegacySupport.a -framework CoreFoundation -framework Security -framework IOKit -lresolv"
+    foreach {pc lib what} [list libtailscale tailscale "Tailscale (tsnet) embedded in a program" \
+                                libtstestcontrol tstestcontrol "Tailscale test control server (tests only)"] {
+        set f [open ${destroot}${prefix}/lib/pkgconfig/${pc}.pc w]
+        puts $f "prefix=${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include/${name}\n"
+        puts $f "Name: ${pc}\nDescription: ${what}\nVersion: ${version}"
+        puts $f "Libs: [string map [list -ltailscale -l${lib}] ${libs}]\nCflags: -I\${includedir}"
+        close $f
+    }
+}
+
+# the archive links and runs natively: Go runtime start-up inside a C program,
+# stamped for 10.9, no non-system dylib
+post-destroot {
+    set smoke ${workpath}/smoke
+    system "${configure.cc} -mmacosx-version-min=10.9 -I${destroot}${prefix}/include/${name} \
+        ${filespath}/smoke.c -L${destroot}${prefix}/lib -ltailscale ${prefix}/lib/libMacportsLegacySupport.a \
+        -framework CoreFoundation -framework Security -framework IOKit -lresolv -o ${smoke}"
+    set commands [exec /usr/bin/otool -l ${smoke}]
+    if {![regexp {LC_VERSION_MIN_MACOSX\s+cmdsize\s+[0-9]+\s+version\s+10\.9(\s|$)} ${commands}]} {
+        return -code error "a program linking ${name} is not stamped for macOS 10.9"
+    }
+    # (the first line is the program's own path)
+    set libraries [join [lrange [split [exec /usr/bin/otool -L ${smoke}] \n] 1 end] \n]
+    if {[regexp {/usr/local/|/opt/local/|@executable_path} ${libraries}]} {
+        return -code error "a program linking ${name} has a non-system runtime dependency"
+    }
+    system "unset DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_FORCE_FLAT_NAMESPACE; DYLD_BIND_AT_LAUNCH=1 ${smoke}"
+}
+
+livecheck.type      none

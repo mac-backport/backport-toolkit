@@ -1,0 +1,32 @@
+backport-toolkit overlay: build tag ts_omit_certstore - with cgo on darwin,
+tailscale.com/control/controlclient signs its registration with a machine
+certificate from the keychain (github.com/tailscale/certstore, an MDM policy
+feature: MachineCertificateSubject). certstore uses Security APIs of macOS
+10.12-12 (SecKeyCreateSignature, SecTrustEvaluateWithError,
+SecTrustCopyCertificateChain) and does not compile against 10.9. The port
+builds with -tags ts_omit_certstore: registration unsigned, exactly as in the
+cgo-free tailscaled the toolkit ships for 10.9 (net/tailscale). The tag
+follows tailscale's ts_omit_* convention for optional features.
+
+--- a/vendor/tailscale.com/control/controlclient/sign_supported.go
++++ b/vendor/tailscale.com/control/controlclient/sign_supported.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build windows || (darwin && !ios && cgo)
++//go:build windows || (darwin && !ios && cgo && !ts_omit_certstore)
+ 
+ package controlclient
+ 
+--- a/vendor/tailscale.com/control/controlclient/sign_unsupported.go
++++ b/vendor/tailscale.com/control/controlclient/sign_unsupported.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build (!windows && !(darwin && cgo)) || ios
++//go:build (!windows && !(darwin && cgo)) || ios || (darwin && ts_omit_certstore)
+ 
+ package controlclient
+ 
